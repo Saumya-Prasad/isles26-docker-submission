@@ -1,4 +1,4 @@
-FROM pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+FROM python:3.11-slim
 
 RUN groupadd -r algorithm && useradd -m --no-log-init -r -g algorithm algorithm
 
@@ -6,6 +6,9 @@ RUN mkdir -p /opt/algorithm /input /output \
     && chown -R algorithm:algorithm /opt/algorithm /input /output
 
 WORKDIR /opt/algorithm
+
+# Install lightweight CPU PyTorch wheel (~800 MB total container size)
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
 COPY --chown=algorithm:algorithm requirements.txt /opt/algorithm/
 RUN pip install --no-cache-dir -r requirements.txt
