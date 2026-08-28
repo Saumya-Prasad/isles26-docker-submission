@@ -3,12 +3,17 @@ import sys
 import glob
 import json
 import numpy as np
-import nibabel as nib
 import scipy.ndimage as ndimage
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+import nibabel as nib
+try:
+    import SimpleITK as sitk
+except ImportError:
+    sitk = None
 
 # ------------------------------------------------------------------------------
 # 1. MODEL ARCHITECTURE DEFINITION (Matching 5-Fold Trained Checkpoints)
@@ -114,12 +119,11 @@ def postprocess_clean_mask(pred_mask, brain_mask, min_lesion_size=35):
     return cleaned
 
 # ------------------------------------------------------------------------------
-# 3. GRAND CHALLENGE PROCESSOR CLASS
+# 3. GRAND CHALLENGE PROCESSOR CLASS WITH DUAL MHA/NIFTI SUPPORT
 # ------------------------------------------------------------------------------
 
 class ISLES2026Algorithm:
     def __init__(self):
-        # Default container paths vs local fallback test paths
         if os.path.exists("/input"):
             self.input_dir = "/input"
             self.output_dir = "/output"
@@ -155,8 +159,52 @@ class ISLES2026Algorithm:
             print("[ISLES'26 Algorithm] Warning: No trained checkpoint found. Using initialized weights.", flush=True)
             self.model.eval()
 
+    def load_volume(self, file_path):
+        is_mha = file_path.endswith('.mha') or file_path.endswith('.mhd')
+        if is_mha and sitk is not None:
+            print(f"[ISLES'26 Algorithm] Loading .mha file via SimpleITK: {file_path}", flush=True)
+            sitk_img = sitk.ReadImage(file_path)
+            arr = sitk.GetArrayFromImage(sitk_img).astype(np.float32) # (Z, Y, X)
+            arr = np.transpose(arr, (2, 1, 0)) # transpose to (X, Y, Z)
+            return arr, None, None, sitk_img, True
+        else:
+            print(f"[ISLES'26 Algorithm] Loading file via Nibabel: {file_path}", flush=True)
+            nib_img = nib.load(file_path)
+            arr = nib_img.get_fdata().astype(np.float32)
+            return arr, nib_img.affine, nib_img.header, None, False
+
+    def save_volume(self, seg_mask, prob_map, file_path_base, ext, affine, header, sitk_ref, is_mha):
+        seg_output_dir = os.path.join(self.output_dir, "images", "stroke-lesion-segmentation")
+        prob_output_dir = os.path.join(self.output_dir, "images", "lesion-probability-map")
+
+        os.makedirs(seg_output_dir, exist_ok=True)
+        os.makedirs(prob_output_dir, exist_ok=True)
+
+        seg_path = os.path.join(seg_output_dir, f"{file_path_base}_stroke-lesion-segmentation{ext}")
+        prob_path = os.path.join(prob_output_dir, f"{file_path_base}_lesion-probability-map{ext}")
+
+        if is_mha and sitk is not None:
+            # Transpose (X, Y, Z) back to (Z, Y, X) for SimpleITK
+            seg_sitk = sitk.GetImageFromArray(np.transpose(seg_mask, (2, 1, 0)))
+            prob_sitk = sitk.GetImageFromArray(np.transpose(prob_map.astype(np.float32), (2, 1, 0)))
+
+            if sitk_ref is not None:
+                seg_sitk.CopyInformation(sitk_ref)
+                prob_sitk.CopyInformation(sitk_ref)
+
+            sitk.WriteImage(seg_sitk, seg_path)
+            sitk.WriteImage(prob_sitk, prob_path)
+        else:
+            if affine is None:
+                affine = np.eye(4)
+            nib.save(nib.Nifti1Image(seg_mask, affine, header), seg_path)
+            nib.save(nib.Nifti1Image(prob_map.astype(np.float32), affine, header), prob_path)
+
+        print(f"[ISLES'26 Algorithm] Successfully saved segmentation: {seg_path}", flush=True)
+        print(f"[ISLES'26 Algorithm] Successfully saved probability map: {prob_path}", flush=True)
+
     def process(self):
-        # 1. Discover T1 Brain MRI Input Files
+        # 1. Discover Input Files
         search_dirs = [
             os.path.join(self.input_dir, "images", "t1-brain-mri"),
             os.path.join(self.input_dir, "images"),
@@ -167,7 +215,8 @@ class ISLES2026Algorithm:
         for s_dir in search_dirs:
             if os.path.exists(s_dir):
                 t1_files = sorted(glob.glob(os.path.join(s_dir, "*.nii*"))) + \
-                           sorted(glob.glob(os.path.join(s_dir, "*.mha")))
+                           sorted(glob.glob(os.path.join(s_dir, "*.mha"))) + \
+                           sorted(glob.glob(os.path.join(s_dir, "*.mhd")))
                 if len(t1_files) > 0:
                     break
 
@@ -178,23 +227,20 @@ class ISLES2026Algorithm:
         t1_path = t1_files[0]
         print(f"[ISLES'26 Algorithm] Processing input scan: {t1_path}", flush=True)
 
-        # 2. Read Stroke Metadata if available
+        # 2. Ingest Stroke Metadata
         meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
         if os.path.exists(meta_path):
             with open(meta_path, "r") as f:
                 meta = json.load(f)
-                print(f"[ISLES'26 Algorithm] Metadata ingested: {meta}", flush=True)
+                print(f"[ISLES'26 Algorithm] Ingested Metadata: {meta}", flush=True)
 
-        # 3. Load NIfTI / MHA Volume
-        input_nib = nib.load(t1_path)
-        raw_img = input_nib.get_fdata().astype(np.float32)
-        affine = input_nib.affine
-        header = input_nib.header
+        # 3. Load Volume (SimpleITK for .mha, Nibabel for .nii)
+        raw_img, affine, header, sitk_ref, is_mha = self.load_volume(t1_path)
 
         brain_mask = (raw_img > 0).astype(np.float32)
         norm_img = normalize_intensity_zscore(raw_img)
 
-        # 4. Interpolate volume to model shape (96, 112, 96)
+        # 4. Interpolate volume to model grid (96, 112, 96)
         target_shape = (96, 112, 96)
         orig_shape = raw_img.shape
 
@@ -207,16 +253,16 @@ class ISLES2026Algorithm:
         # 5. Generate Spatial Prior Channel
         prior_res = generate_spatial_prior_channel(target_shape)
 
-        # 6. Tensor Preparation & Single-Pass Inference
+        # 6. Model Inference
         in_tensor = torch.from_numpy(np.stack([img_res, prior_res], axis=0)).unsqueeze(0).float().to(self.device)
 
         with torch.no_grad():
             pred_prob_res = self.model(in_tensor)[0, 0].cpu().numpy()
 
-        # Clean 3D connected component filtering & brain tissue masking
+        # Clean 3D noise filtering
         clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, min_lesion_size=35)
 
-        # 7. Resample prediction back to original input spatial volume
+        # 7. Resample back to original spatial volume
         prob_t = torch.from_numpy(pred_prob_res).unsqueeze(0).unsqueeze(0)
         mask_t = torch.from_numpy(clean_mask_res).unsqueeze(0).unsqueeze(0)
 
@@ -226,26 +272,11 @@ class ISLES2026Algorithm:
         orig_prob = np.clip(orig_prob * brain_mask, 0.0, 1.0)
         orig_mask = (orig_mask > 0.5).astype(np.uint8) * brain_mask.astype(np.uint8)
 
-        # 8. Create Output Directories
-        seg_output_dir = os.path.join(self.output_dir, "images", "stroke-lesion-segmentation")
-        prob_output_dir = os.path.join(self.output_dir, "images", "lesion-probability-map")
-
-        os.makedirs(seg_output_dir, exist_ok=True)
-        os.makedirs(prob_output_dir, exist_ok=True)
-
-        # Determine file extension (.nii.gz or .mha)
+        # 8. Save Outputs
         ext = ".nii.gz" if t1_path.endswith(".nii.gz") or t1_path.endswith(".nii") else ".mha"
-        base_name = os.path.basename(t1_path).replace(".nii.gz", "").replace(".nii", "").replace(".mha", "")
+        base_name = os.path.basename(t1_path).replace(".nii.gz", "").replace(".nii", "").replace(".mha", "").replace(".mhd", "")
 
-        seg_path = os.path.join(seg_output_dir, f"{base_name}_stroke-lesion-segmentation{ext}")
-        prob_path = os.path.join(prob_output_dir, f"{base_name}_lesion-probability-map{ext}")
-
-        # Save output NIfTI files with original header/affine
-        nib.save(nib.Nifti1Image(orig_mask, affine, header), seg_path)
-        nib.save(nib.Nifti1Image(orig_prob.astype(np.float32), affine, header), prob_path)
-
-        print(f"[ISLES'26 Algorithm] Saved Segmentation Mask to: {seg_path}", flush=True)
-        print(f"[ISLES'26 Algorithm] Saved Probability Map to: {prob_path}", flush=True)
+        self.save_volume(orig_mask, orig_prob, base_name, ext, affine, header, sitk_ref, is_mha)
         print("[ISLES'26 Algorithm] Inference completed successfully!", flush=True)
 
 if __name__ == "__main__":
