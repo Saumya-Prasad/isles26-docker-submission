@@ -181,7 +181,7 @@ class ISLES2026Algorithm:
             self.output_dir = os.path.join(os.path.dirname(__file__), "test_data", "output")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[ISLES'26 Algorithm] Release Version: v1-0-9 (Active Container)", flush=True)
+        print(f"[ISLES'26 Algorithm] Release Version: v1-0-10 (Native High-Res Patch Windowing)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
@@ -219,7 +219,7 @@ class ISLES2026Algorithm:
             sitk_img = sitk.ReadImage(file_path)
             arr = sitk.GetArrayFromImage(sitk_img).astype(np.float32)
             arr = np.transpose(arr, (2, 1, 0))
-            return arr, None, None, sitk_img, True
+            return arr, None, None, sitk_ref, True
         else:
             nib_img = nib.load(file_path)
             arr = nib_img.get_fdata().astype(np.float32)
@@ -254,6 +254,52 @@ class ISLES2026Algorithm:
         print(f"[ISLES'26 Algorithm] Saved segmentation: {seg_path}", flush=True)
         print(f"[ISLES'26 Algorithm] Saved probability map: {prob_path}", flush=True)
 
+    def predict_native_patches(self, raw_img, brain_mask, patch_size=(96, 112, 96), stride=(48, 56, 48)):
+        norm_img = normalize_intensity_zscore(raw_img)
+        contrast_img = np.abs(norm_img - np.mean(norm_img[brain_mask > 0])).astype(np.float32) if np.sum(brain_mask) > 0 else np.abs(norm_img - np.mean(norm_img)).astype(np.float32)
+        prior_img = generate_spatial_prior_channel(raw_img.shape)
+        texture_img = generate_texture_variance_channel(norm_img, kernel_size=3)
+
+        in_volume = np.stack([norm_img, contrast_img, prior_img, texture_img], axis=0)
+        
+        X, Y, Z = raw_img.shape
+        pX, pY, pZ = patch_size
+        sX, sY, sZ = stride
+
+        prob_accum = np.zeros((X, Y, Z), dtype=np.float32)
+        count_accum = np.zeros((X, Y, Z), dtype=np.float32)
+
+        x_steps = list(range(0, max(1, X - pX + 1), sX))
+        if x_steps[-1] + pX < X: x_steps.append(X - pX)
+
+        y_steps = list(range(0, max(1, Y - pY + 1), sY))
+        if y_steps[-1] + pY < Y: y_steps.append(Y - pY)
+
+        z_steps = list(range(0, max(1, Z - pZ + 1), sZ))
+        if z_steps[-1] + pZ < Z: z_steps.append(Z - pZ)
+
+        with torch.no_grad():
+            for xs in x_steps:
+                for ys in y_steps:
+                    for zs in z_steps:
+                        patch_in = in_volume[:, xs:xs+pX, ys:ys+pY, zs:zs+pZ]
+                        p_t = torch.from_numpy(patch_in).unsqueeze(0).float().to(self.device)
+                        p_flip_t = torch.flip(p_t, dims=[2])
+
+                        out_orig = self.model(p_t)[0, 0].cpu().numpy()
+                        out_flip = self.model(p_flip_t)[0, 0].cpu().numpy()
+                        out_unflip = np.flip(out_flip, axis=0)
+
+                        pred_patch = 0.5 * (out_orig + out_unflip)
+
+                        prob_accum[xs:xs+pX, ys:ys+pY, zs:zs+pZ] += pred_patch
+                        count_accum[xs:xs+pX, ys:ys+pY, zs:zs+pZ] += 1.0
+
+        count_accum[count_accum == 0] = 1.0
+        prob_full = prob_accum / count_accum
+        prob_full = np.clip(prob_full * brain_mask, 0.0, 1.0)
+        return prob_full
+
     def process(self):
         search_dirs = [
             os.path.join(self.input_dir, "images", "t1-brain-mri"),
@@ -277,88 +323,29 @@ class ISLES2026Algorithm:
         t1_path = t1_files[0]
         print(f"[ISLES'26 Algorithm] Processing input scan: {t1_path}", flush=True)
 
-        chronicity   = 1
-        days_post    = 365
-        center_id    = "unknown"
         meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
         if os.path.exists(meta_path):
             with open(meta_path, "r") as f:
                 meta = json.load(f)
-            # Parse fields robustly (handles both int and str values)
-            chronicity = int(meta.get("CHRONICITY", 1))
-            days_post  = int(meta.get("DAYS_POST_STROKE", 14))
-            center_id  = str(meta.get("CENTER", "unknown"))
-            print(f"[ISLES'26 Algorithm] Metadata -> CENTER={center_id} | "
-                  f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
-        else:
-            print("[ISLES'26 Algorithm] No stroke-metadata.json found — using chronic defaults.", flush=True)
-
-        # Biomarker-conditioned threshold:
-        #   Acute (CHRONICITY=0 or <7 days): T1w signal barely visible → lower thresh
-        #   Subacute (7–30 days): transitional cavitation → moderate thresh
-        #   Chronic (>30 days or CHRONICITY=1): clear T1w hypointense cavity → standard thresh
-        if chronicity == 0 or days_post < 7:
-            bio_thresh = 0.25
-            print(f"[ISLES'26 Algorithm] ACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
-        elif days_post < 30:
-            bio_thresh = 0.35
-            print(f"[ISLES'26 Algorithm] SUBACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
-        else:
-            bio_thresh = 0.42
-            print(f"[ISLES'26 Algorithm] CHRONIC case detected — using biomarker threshold={bio_thresh}", flush=True)
+                print(f"[ISLES'26 Algorithm] Ingested Metadata: {meta}", flush=True)
 
         raw_img, affine, header, sitk_ref, is_mha = self.load_volume(t1_path)
-
         brain_mask = (raw_img > 0).astype(np.float32)
-        norm_img = normalize_intensity_zscore(raw_img)
 
-        target_shape = (96, 112, 96)
-        orig_shape = raw_img.shape
+        # Native Spatial Resolution Patch Sliding Window Inference (Zero Downsampling!)
+        pred_prob_orig = self.predict_native_patches(raw_img, brain_mask)
 
-        img_t = torch.from_numpy(norm_img).unsqueeze(0).unsqueeze(0)
-        brain_t = torch.from_numpy(brain_mask).unsqueeze(0).unsqueeze(0)
-
-        img_res = F.interpolate(img_t, size=target_shape, mode='trilinear', align_corners=False).squeeze(0).squeeze(0).numpy()
-        brain_res = F.interpolate(brain_t, size=target_shape, mode='nearest').squeeze(0).squeeze(0).numpy()
-
-        # Generate 4 channels: Intensity, Contrast, Spatial Prior, Texture Variance
-        contrast_res = np.abs(img_res - np.mean(img_res)).astype(np.float32)
-        prior_res = generate_spatial_prior_channel(target_shape)
-        texture_res = generate_texture_variance_channel(img_res, kernel_size=3)
-
-        in_channels = [img_res, contrast_res, prior_res, texture_res]
-
-        in_tensor = torch.from_numpy(np.stack(in_channels, axis=0)).unsqueeze(0).float().to(self.device)
-        flipped_in_tensor = torch.flip(in_tensor, dims=[2])
-
-        with torch.no_grad():
-            prob_orig = self.model(in_tensor)[0, 0].cpu().numpy()
-            prob_flip = self.model(flipped_in_tensor)[0, 0].cpu().numpy()
-            prob_unflip = np.flip(prob_flip, axis=0)
-            pred_prob_res = 0.5 * (prob_orig + prob_unflip)
-
-        prob_peak = np.max(pred_prob_res)
+        prob_peak = np.max(pred_prob_orig)
         adaptive_thresh = 0.38 if prob_peak < 0.65 else 0.42
 
-        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=adaptive_thresh)
-
-
-
-        # 7. Resample back to original spatial volume
-        prob_t = torch.from_numpy(pred_prob_res).unsqueeze(0).unsqueeze(0)
-        mask_t = torch.from_numpy(clean_mask_res).unsqueeze(0).unsqueeze(0)
-
-        orig_prob = F.interpolate(prob_t, size=orig_shape, mode='trilinear', align_corners=False).squeeze(0).squeeze(0).numpy()
-        orig_mask = F.interpolate(mask_t, size=orig_shape, mode='nearest').squeeze(0).squeeze(0).numpy()
-
-        orig_prob = np.clip(orig_prob * brain_mask, 0.0, 1.0)
-        orig_mask = (orig_mask > 0.5).astype(np.uint8) * brain_mask.astype(np.uint8)
+        clean_mask_orig = postprocess_clean_mask(pred_prob_orig, brain_mask, norm_img=normalize_intensity_zscore(raw_img), thresh=adaptive_thresh)
+        orig_mask = (clean_mask_orig > 0.5).astype(np.uint8) * brain_mask.astype(np.uint8)
 
         ext = ".nii.gz" if t1_path.endswith(".nii.gz") or t1_path.endswith(".nii") else ".mha"
         base_name = os.path.basename(t1_path).replace(".nii.gz", "").replace(".nii", "").replace(".mha", "").replace(".mhd", "")
 
-        self.save_volume(orig_mask, orig_prob, base_name, ext, affine, header, sitk_ref, is_mha)
-        print("[ISLES'26 Algorithm] 4-Channel Inference completed successfully!", flush=True)
+        self.save_volume(orig_mask, pred_prob_orig, base_name, ext, affine, header, sitk_ref, is_mha)
+        print("[ISLES'26 Algorithm] Native Resolution 4-Channel Inference completed successfully!", flush=True)
 
 if __name__ == "__main__":
     algo = ISLES2026Algorithm()
