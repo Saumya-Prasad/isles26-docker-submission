@@ -5,7 +5,7 @@ echo "==========================================================================
 echo "  BUILDING AND EXPORTING ISLES'26 GRAND CHALLENGE DOCKER CONTAINER"
 echo "================================================================================"
 
-docker build -t isles26_algorithm .
+docker build --platform linux/amd64 -t isles26_algorithm .
 
 echo "[INFO] Exporting container archive: isles26_algorithm_submission.tar.gz"
 docker save isles26_algorithm | gzip -c > isles26_algorithm_submission.tar.gz

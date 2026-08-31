@@ -106,17 +106,83 @@ def generate_spatial_prior_channel(target_shape=(96, 112, 96)):
     prior = np.exp(-2.0 * (dist_from_center**2)).astype(np.float32)
     return prior
 
-def postprocess_clean_mask(pred_mask, brain_mask, min_lesion_size=35):
-    cleaned = (pred_mask > 0.45).astype(np.float32) * (brain_mask > 0)
-    labeled, num_components = ndimage.label(cleaned)
-    if num_components > 0:
-        component_sizes = ndimage.sum(cleaned, labeled, range(1, num_components + 1))
-        small_mask = component_sizes < min_lesion_size
-        remove_pixels = small_mask[labeled - 1]
-        remove_pixels[labeled == 0] = False
-        cleaned[remove_pixels] = 0
-    cleaned = ndimage.binary_fill_holes(cleaned).astype(np.float32)
-    return cleaned
+def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.42, min_lesion_size=35):
+    """Automated postprocessor with Adaptive Ventricle Exclusion & Solid Hole Filling."""
+    # 1. Base thresholding inside brain mask
+    pred_bin = (pred_mask > thresh).astype(np.float32) * (brain_mask > 0)
+    initial_volume = np.sum(pred_bin)
+    struct = ndimage.generate_binary_structure(3, 1)
+
+    # 2. Adaptive Parameter Selection based on initial prediction volume
+    if initial_volume > 2000:
+        opening_iters = 2
+        min_comp_size = 1000
+        dilated_iterations = 4
+    else:
+        opening_iters = 0
+        min_comp_size = 50
+        dilated_iterations = 2
+
+    # 3. 3D Morphological Opening to sever thin bridges
+    if opening_iters > 0:
+        pred_bin = ndimage.binary_opening(pred_bin, structure=struct, iterations=opening_iters).astype(np.float32)
+
+    # 4. Contralateral Midline Reflection / Hemispheric Asymmetry prior
+    # Flip the volume along the X-axis (Left-Right axis, first dimension of size 96)
+    flipped_img = np.flip(norm_img, axis=0)
+    contralateral_diff = np.abs(norm_img - flipped_img)
+    diff_smooth = ndimage.gaussian_filter(contralateral_diff, sigma=1.5)
+
+    # 5. Central Ventricle Exclusion Corridor (X in [28%, 58%], Y in [35%, 65%], Z in [25%, 72%])
+    x_dim, y_dim, z_dim = norm_img.shape
+    x_indices, y_indices, z_indices = np.ogrid[:x_dim, :y_dim, :z_dim]
+    norm_x = x_indices / float(x_dim)
+    norm_y = y_indices / float(y_dim)
+    norm_z = z_indices / float(z_dim)
+
+    ventricle_corridor = (0.28 <= norm_x) & (norm_x <= 0.58) & \
+                         (0.35 <= norm_y) & (norm_y <= 0.65) & \
+                         (0.25 <= norm_z) & (norm_z <= 0.72)
+                         
+    csf_ventricle_mask = ventricle_corridor & (norm_img < -0.40)
+    
+    cleaned_components = pred_bin.copy()
+    if np.sum(csf_ventricle_mask) > 0 and dilated_iterations > 0:
+        dilated_ventricle_mask = ndimage.binary_dilation(csf_ventricle_mask, structure=struct, iterations=dilated_iterations)
+        cleaned_components[dilated_ventricle_mask] = 0.0
+
+    # 6. Filter out remaining disconnected central components using symmetry and size
+    labeled, num_comp = ndimage.label(cleaned_components)
+    for comp_idx in range(1, num_comp + 1):
+        comp_mask = (labeled == comp_idx)
+        comp_size = np.sum(comp_mask)
+        z_c, y_c, x_c = np.where(comp_mask)
+        m_x = np.mean(x_c) / float(x_dim)
+        m_y = np.mean(y_c) / float(y_dim)
+        
+        # Calculate component mean asymmetry
+        mean_asymmetry = np.mean(diff_smooth[comp_mask])
+        is_central = (0.30 <= m_x <= 0.58) and (0.35 <= m_y <= 0.65)
+        
+        if is_central and mean_asymmetry < 0.35 and comp_size < 5000:
+            cleaned_components[comp_mask] = 0.0
+        elif is_central and comp_size < min_comp_size:
+            cleaned_components[comp_mask] = 0.0
+
+    # 6. 2D Slice Closing & Hole Filling (25x25 kernel seals white vessel bays solid)
+    clean_pred = np.zeros_like(cleaned_components)
+    struct_close = np.ones((25, 25))
+    for z in range(cleaned_components.shape[2]):
+        if np.any(cleaned_components[:, :, z] > 0):
+            closed_slice = ndimage.binary_closing(cleaned_components[:, :, z], structure=struct_close)
+            clean_pred[:, :, z] = ndimage.binary_fill_holes(closed_slice).astype(np.float32)
+            
+    return clean_pred
+
+
+
+
+
 
 # ------------------------------------------------------------------------------
 # 3. GRAND CHALLENGE PROCESSOR CLASS WITH DUAL MHA/NIFTI SUPPORT
@@ -134,8 +200,9 @@ class ISLES2026Algorithm:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
-        self.model = PEFT3DAttentionUNet(in_ch=2, out_ch=1, base=16).to(self.device)
+        self.model = PEFT3DAttentionUNet(in_ch=3, out_ch=1, base=16).to(self.device)
         self.load_model_weights()
+
 
     def load_model_weights(self):
         ckpt_paths = [
@@ -148,12 +215,15 @@ class ISLES2026Algorithm:
             if os.path.exists(path):
                 try:
                     state = torch.load(path, map_location=self.device)
+                    if isinstance(state, dict) and 'model_state_dict' in state:
+                        state = state['model_state_dict']
                     self.model.load_state_dict(state, strict=True)
                     self.model.eval()
                     print(f"[ISLES'26 Algorithm] Successfully loaded model checkpoint from: {path}", flush=True)
                     loaded = True
                     break
                 except Exception as e:
+
                     print(f"Warning loading checkpoint {path}: {e}", flush=True)
         if not loaded:
             print("[ISLES'26 Algorithm] Warning: No trained checkpoint found. Using initialized weights.", flush=True)
@@ -250,17 +320,29 @@ class ISLES2026Algorithm:
         img_res = F.interpolate(img_t, size=target_shape, mode='trilinear', align_corners=False).squeeze(0).squeeze(0).numpy()
         brain_res = F.interpolate(brain_t, size=target_shape, mode='nearest').squeeze(0).squeeze(0).numpy()
 
-        # 5. Generate Spatial Prior Channel
+        # 5. Generate Anomaly Contrast & Spatial Prior Channels
+        contrast_res = np.abs(img_res - np.mean(img_res)).astype(np.float32)
         prior_res = generate_spatial_prior_channel(target_shape)
 
-        # 6. Model Inference
-        in_tensor = torch.from_numpy(np.stack([img_res, prior_res], axis=0)).unsqueeze(0).float().to(self.device)
+        # 6. Model Inference with TTA Sagittal Mirror Flip (NO Retraining Required!)
+        in_tensor = torch.from_numpy(np.stack([img_res, contrast_res, prior_res], axis=0)).unsqueeze(0).float().to(self.device)
+        flipped_in_tensor = torch.flip(in_tensor, dims=[2])
 
         with torch.no_grad():
-            pred_prob_res = self.model(in_tensor)[0, 0].cpu().numpy()
+            prob_orig = self.model(in_tensor)[0, 0].cpu().numpy()
+            prob_flip = self.model(flipped_in_tensor)[0, 0].cpu().numpy()
+            prob_unflip = np.flip(prob_flip, axis=0)
+            # TTA Ensemble Averaging: Smooths prediction noise and boosts lesion recall
+            pred_prob_res = 0.5 * (prob_orig + prob_unflip)
 
-        # Clean 3D noise filtering
-        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, min_lesion_size=35)
+        # Dynamic Threshold Calibration: Adaptive threshold based on prediction peak confidence
+        prob_peak = np.max(pred_prob_res)
+        adaptive_thresh = 0.38 if prob_peak < 0.65 else 0.42
+
+        # Clean 3D noise filtering & Bilateral Hemispheric Asymmetry Filtering
+        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=adaptive_thresh)
+
+
 
         # 7. Resample back to original spatial volume
         prob_t = torch.from_numpy(pred_prob_res).unsqueeze(0).unsqueeze(0)
