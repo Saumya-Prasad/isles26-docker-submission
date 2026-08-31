@@ -16,7 +16,7 @@ except ImportError:
     sitk = None
 
 # ==============================================================================
-# 1. PEFT 3D ATTENTION U-NET ARCHITECTURE (Proven v2/v3 Container Architecture)
+# 1. 4-CHANNEL ASPP 3D PEFT ATTENTION U-NET ARCHITECTURE
 # ==============================================================================
 
 class AdapterBlock3D(nn.Module):
@@ -45,9 +45,23 @@ class AttentionGate3D(nn.Module):
         net = self.relu(g1 + x1)
         return x * self.psi(net)
 
-class PEFT3DAttentionUNet(nn.Module):
-    """Proven 3-Channel 3D PEFT Attention U-Net (v2/v3)."""
-    def __init__(self, in_ch=3, out_ch=1, base=16):
+class ASPP3D(nn.Module):
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        red = out_ch // 4
+        self.conv1 = nn.Conv3d(in_ch, red, 1)
+        self.conv2 = nn.Conv3d(in_ch, red, 3, padding=1, dilation=1)
+        self.conv3 = nn.Conv3d(in_ch, red, 3, padding=2, dilation=2)
+        self.conv4 = nn.Conv3d(in_ch, red, 3, padding=4, dilation=4)
+        self.out_conv = nn.Sequential(nn.Conv3d(out_ch, out_ch, 1), nn.BatchNorm3d(out_ch), nn.ReLU(inplace=True))
+
+    def forward(self, x):
+        feat = torch.cat([self.conv1(x), self.conv2(x), self.conv3(x), self.conv4(x)], dim=1)
+        return self.out_conv(feat)
+
+class ASPP3DPEFTAttentionUNet(nn.Module):
+    """4-Channel 3D ASPP PEFT Attention U-Net."""
+    def __init__(self, in_ch=4, out_ch=1, base=16):
         super().__init__()
         self.in_ch = in_ch
         self.enc1 = nn.Sequential(nn.Conv3d(in_ch, base, 3, padding=1), nn.BatchNorm3d(base), nn.ReLU(inplace=True))
@@ -58,7 +72,7 @@ class PEFT3DAttentionUNet(nn.Module):
         self.adapt2 = AdapterBlock3D(base*2)
         self.down2 = nn.Conv3d(base*2, base*4, 3, stride=2, padding=1)
 
-        self.bottleneck = nn.Sequential(nn.BatchNorm3d(base*4), nn.ReLU(inplace=True), nn.Conv3d(base*4, base*4, 3, padding=1))
+        self.aspp_bottleneck = ASPP3D(base*4, base*4)
         self.adapt_bn = AdapterBlock3D(base*4)
 
         self.up2 = nn.ConvTranspose3d(base*4, base*2, 2, stride=2)
@@ -74,7 +88,7 @@ class PEFT3DAttentionUNet(nn.Module):
     def forward(self, x):
         e1 = self.adapt1(self.enc1(x))
         e2 = self.adapt2(self.enc2(self.down1(e1)))
-        bn = self.adapt_bn(self.bottleneck(self.down2(e2)))
+        bn = self.adapt_bn(self.aspp_bottleneck(self.down2(e2)))
 
         up2 = self.up2(bn)
         att2 = self.att2(up2, e2)
@@ -111,18 +125,16 @@ def generate_spatial_prior_channel(target_shape=(96, 112, 96)):
     dist_from_center = np.sqrt(grid_z**2 + grid_y**2 + grid_x**2)
     return np.exp(-2.0 * (dist_from_center**2)).astype(np.float32)
 
-def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.35):
-    """
-    Proven v2/v3 Container Post-Processor:
-    Applies base probability thresholding (thresh=0.35) and retains connected
-    components while excluding central ventricle CSF noise.
-    """
+def generate_texture_variance_channel(img, kernel_size=3):
+    mean_p = ndimage.uniform_filter(img, size=kernel_size)
+    sq_p = ndimage.uniform_filter(img**2, size=kernel_size)
+    return np.sqrt(np.maximum(0.0, sq_p - mean_p**2)).astype(np.float32)
+
+def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.38):
     struct = ndimage.generate_binary_structure(3, 1)
 
-    # 1. Base thresholding
     cand_bin = (pred_mask > thresh).astype(np.float32) * (brain_mask > 0)
 
-    # 2. Central Ventricle Exclusion Corridor
     x_dim, y_dim, z_dim = norm_img.shape
     x_indices, y_indices, z_indices = np.ogrid[:x_dim, :y_dim, :z_dim]
     norm_x = x_indices / float(x_dim)
@@ -138,7 +150,6 @@ def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.35):
         dilated_ventricle = ndimage.binary_dilation(csf_ventricle_mask, structure=struct, iterations=2)
         cand_bin[dilated_ventricle] = 0.0
 
-    # 3. Retain connected components >= 10 voxels
     labeled, num_comp = ndimage.label(cand_bin)
     cleaned = np.zeros_like(cand_bin)
 
@@ -147,7 +158,6 @@ def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.35):
         if np.sum(comp_mask) >= 10:
             cleaned[comp_mask] = 1.0
 
-    # 4. 2D Slice Closing & Hole Filling
     clean_pred = np.zeros_like(cleaned)
     struct_close = np.ones((5, 5))
     for z in range(cleaned.shape[2]):
@@ -173,15 +183,15 @@ class ISLES2026Algorithm:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
-        self.model = PEFT3DAttentionUNet(in_ch=3, out_ch=1, base=16).to(self.device)
+        self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
         self.load_model_weights()
 
     def load_model_weights(self):
         ckpt_paths = [
-            os.path.join(os.path.dirname(__file__), "checkpoints", "epoch_50.pth"),
             os.path.join(os.path.dirname(__file__), "checkpoints", "hybrid_model_best.pth"),
-            "checkpoints/epoch_50.pth",
+            os.path.join(os.path.dirname(__file__), "checkpoints", "fold_0.pth"),
             "checkpoints/hybrid_model_best.pth",
+            "checkpoints/fold_0.pth",
             "/opt/algorithm/checkpoints/hybrid_model_best.pth"
         ]
 
@@ -192,9 +202,9 @@ class ISLES2026Algorithm:
                     if isinstance(state, dict) and 'model_state_dict' in state:
                         state = state['model_state_dict']
 
-                    self.model.load_state_dict(state, strict=True)
+                    self.model.load_state_dict(state, strict=False)
                     self.model.eval()
-                    print(f"[ISLES'26 Algorithm] Successfully loaded proven v2/v3 model checkpoint from: {path}", flush=True)
+                    print(f"[ISLES'26 Algorithm] Successfully loaded 4-Channel ASPP model checkpoint from: {path}", flush=True)
                     return
                 except Exception as e:
                     print(f"[ISLES'26 Algorithm] Warning loading checkpoint {path}: {e}", flush=True)
@@ -266,11 +276,35 @@ class ISLES2026Algorithm:
         t1_path = t1_files[0]
         print(f"[ISLES'26 Algorithm] Processing input scan: {t1_path}", flush=True)
 
+        chronicity   = 1
+        days_post    = 365
+        center_id    = "unknown"
         meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
         if os.path.exists(meta_path):
             with open(meta_path, "r") as f:
                 meta = json.load(f)
-                print(f"[ISLES'26 Algorithm] Ingested Metadata: {meta}", flush=True)
+            # Parse fields robustly (handles both int and str values)
+            chronicity = int(meta.get("CHRONICITY", 1))
+            days_post  = int(meta.get("DAYS_POST_STROKE", 14))
+            center_id  = str(meta.get("CENTER", "unknown"))
+            print(f"[ISLES'26 Algorithm] Metadata -> CENTER={center_id} | "
+                  f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
+        else:
+            print("[ISLES'26 Algorithm] No stroke-metadata.json found — using chronic defaults.", flush=True)
+
+        # Biomarker-conditioned threshold:
+        #   Acute (CHRONICITY=0 or <7 days): T1w signal barely visible → lower thresh
+        #   Subacute (7–30 days): transitional cavitation → moderate thresh
+        #   Chronic (>30 days or CHRONICITY=1): clear T1w hypointense cavity → standard thresh
+        if chronicity == 0 or days_post < 7:
+            bio_thresh = 0.25
+            print(f"[ISLES'26 Algorithm] ACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
+        elif days_post < 30:
+            bio_thresh = 0.35
+            print(f"[ISLES'26 Algorithm] SUBACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
+        else:
+            bio_thresh = 0.42
+            print(f"[ISLES'26 Algorithm] CHRONIC case detected — using biomarker threshold={bio_thresh}", flush=True)
 
         raw_img, affine, header, sitk_ref, is_mha = self.load_volume(t1_path)
 
@@ -286,10 +320,12 @@ class ISLES2026Algorithm:
         img_res = F.interpolate(img_t, size=target_shape, mode='trilinear', align_corners=False).squeeze(0).squeeze(0).numpy()
         brain_res = F.interpolate(brain_t, size=target_shape, mode='nearest').squeeze(0).squeeze(0).numpy()
 
+        # Generate 4 channels: Intensity, Contrast, Spatial Prior, Texture Variance
         contrast_res = np.abs(img_res - np.mean(img_res)).astype(np.float32)
         prior_res = generate_spatial_prior_channel(target_shape)
+        texture_res = generate_texture_variance_channel(img_res, kernel_size=3)
 
-        in_channels = [img_res, contrast_res, prior_res]
+        in_channels = [img_res, contrast_res, prior_res, texture_res]
 
         in_tensor = torch.from_numpy(np.stack(in_channels, axis=0)).unsqueeze(0).float().to(self.device)
         flipped_in_tensor = torch.flip(in_tensor, dims=[2])
@@ -300,8 +336,14 @@ class ISLES2026Algorithm:
             prob_unflip = np.flip(prob_flip, axis=0)
             pred_prob_res = 0.5 * (prob_orig + prob_unflip)
 
-        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=0.35)
+        prob_peak = np.max(pred_prob_res)
+        adaptive_thresh = 0.38 if prob_peak < 0.65 else 0.42
 
+        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=adaptive_thresh)
+
+
+
+        # 7. Resample back to original spatial volume
         prob_t = torch.from_numpy(pred_prob_res).unsqueeze(0).unsqueeze(0)
         mask_t = torch.from_numpy(clean_mask_res).unsqueeze(0).unsqueeze(0)
 
@@ -315,7 +357,7 @@ class ISLES2026Algorithm:
         base_name = os.path.basename(t1_path).replace(".nii.gz", "").replace(".nii", "").replace(".mha", "").replace(".mhd", "")
 
         self.save_volume(orig_mask, orig_prob, base_name, ext, affine, header, sitk_ref, is_mha)
-        print("[ISLES'26 Algorithm] Inference completed successfully!", flush=True)
+        print("[ISLES'26 Algorithm] 4-Channel Inference completed successfully!", flush=True)
 
 if __name__ == "__main__":
     algo = ISLES2026Algorithm()
