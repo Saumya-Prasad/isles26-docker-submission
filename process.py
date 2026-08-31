@@ -181,7 +181,6 @@ class ISLES2026Algorithm:
             self.output_dir = os.path.join(os.path.dirname(__file__), "test_data", "output")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[ISLES'26 Algorithm] Release Version: v1-0-10 (Native High-Res Patch Windowing)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
@@ -219,7 +218,7 @@ class ISLES2026Algorithm:
             sitk_img = sitk.ReadImage(file_path)
             arr = sitk.GetArrayFromImage(sitk_img).astype(np.float32)
             arr = np.transpose(arr, (2, 1, 0))
-            return arr, None, None, sitk_ref, True
+            return arr, None, None, sitk_img, True
         else:
             nib_img = nib.load(file_path)
             arr = nib_img.get_fdata().astype(np.float32)
@@ -323,11 +322,35 @@ class ISLES2026Algorithm:
         t1_path = t1_files[0]
         print(f"[ISLES'26 Algorithm] Processing input scan: {t1_path}", flush=True)
 
+        chronicity   = 1
+        days_post    = 365
+        center_id    = "unknown"
         meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
         if os.path.exists(meta_path):
             with open(meta_path, "r") as f:
                 meta = json.load(f)
-                print(f"[ISLES'26 Algorithm] Ingested Metadata: {meta}", flush=True)
+            # Parse fields robustly (handles both int and str values)
+            chronicity = int(meta.get("CHRONICITY", 1))
+            days_post  = int(meta.get("DAYS_POST_STROKE", 14))
+            center_id  = str(meta.get("CENTER", "unknown"))
+            print(f"[ISLES'26 Algorithm] Metadata -> CENTER={center_id} | "
+                  f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
+        else:
+            print("[ISLES'26 Algorithm] No stroke-metadata.json found — using chronic defaults.", flush=True)
+
+        # Biomarker-conditioned threshold:
+        #   Acute (CHRONICITY=0 or <7 days): T1w signal barely visible → lower thresh
+        #   Subacute (7–30 days): transitional cavitation → moderate thresh
+        #   Chronic (>30 days or CHRONICITY=1): clear T1w hypointense cavity → standard thresh
+        if chronicity == 0 or days_post < 7:
+            bio_thresh = 0.25
+            print(f"[ISLES'26 Algorithm] ACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
+        elif days_post < 30:
+            bio_thresh = 0.35
+            print(f"[ISLES'26 Algorithm] SUBACUTE case detected — using biomarker threshold={bio_thresh}", flush=True)
+        else:
+            bio_thresh = 0.42
+            print(f"[ISLES'26 Algorithm] CHRONIC case detected — using biomarker threshold={bio_thresh}", flush=True)
 
         raw_img, affine, header, sitk_ref, is_mha = self.load_volume(t1_path)
         brain_mask = (raw_img > 0).astype(np.float32)
