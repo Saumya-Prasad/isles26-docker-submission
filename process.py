@@ -181,6 +181,7 @@ class ISLES2026Algorithm:
             self.output_dir = os.path.join(os.path.dirname(__file__), "test_data", "output")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"[ISLES'26 Algorithm] Release Version: v1-0-9 (Active Container)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
