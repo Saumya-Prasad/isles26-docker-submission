@@ -1,3 +1,5 @@
 *.zip
 *.tar.gz
 test_data/output/
+__pycache__/
+*.pyc
