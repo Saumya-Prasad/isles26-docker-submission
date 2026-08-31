@@ -169,13 +169,14 @@ def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.42, min_les
         elif is_central and comp_size < min_comp_size:
             cleaned_components[comp_mask] = 0.0
 
-    # 6. 2D Slice Closing & Hole Filling (25x25 kernel seals white vessel bays solid)
+    # 6. 2D Slice Closing & Hole Filling (7x7 kernel fills internal necrotic core holes without outer blob expansion)
     clean_pred = np.zeros_like(cleaned_components)
-    struct_close = np.ones((25, 25))
+    struct_close = np.ones((7, 7))
     for z in range(cleaned_components.shape[2]):
         if np.any(cleaned_components[:, :, z] > 0):
             closed_slice = ndimage.binary_closing(cleaned_components[:, :, z], structure=struct_close)
-            clean_pred[:, :, z] = ndimage.binary_fill_holes(closed_slice).astype(np.float32)
+            filled_slice = ndimage.binary_fill_holes(closed_slice).astype(np.float32)
+            clean_pred[:, :, z] = filled_slice
             
     return clean_pred
 
