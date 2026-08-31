@@ -1,5 +1,10 @@
 *.zip
 *.tar.gz
 test_data/output/
+test_data_highres/
 __pycache__/
 *.pyc
+preprocessed_patch_cache*/
+cache/
+*.npy
+*.npz
