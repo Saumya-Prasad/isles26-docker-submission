@@ -16,7 +16,7 @@ except ImportError:
     sitk = None
 
 # ==============================================================================
-# 1. LIGHTWEIGHT 3D PEFT ATTENTION U-NET ARCHITECTURE (ISLES 2026 SOTA)
+# 1. PEFT 3D ATTENTION U-NET ARCHITECTURE (Proven v2/v3 Container Architecture)
 # ==============================================================================
 
 class AdapterBlock3D(nn.Module):
@@ -45,28 +45,9 @@ class AttentionGate3D(nn.Module):
         net = self.relu(g1 + x1)
         return x * self.psi(net)
 
-class ASPP3D(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super().__init__()
-        self.conv1 = nn.Sequential(nn.Conv3d(in_channels, out_channels, 1), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-        self.conv2 = nn.Sequential(nn.Conv3d(in_channels, out_channels, 3, padding=1, dilation=1), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-        self.conv3 = nn.Sequential(nn.Conv3d(in_channels, out_channels, 3, padding=2, dilation=2), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-        self.conv4 = nn.Sequential(nn.Conv3d(in_channels, out_channels, 3, padding=4, dilation=4), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-        self.pool = nn.Sequential(nn.AdaptiveAvgPool3d(1), nn.Conv3d(in_channels, out_channels, 1), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-        self.out_conv = nn.Sequential(nn.Conv3d(out_channels * 5, out_channels, 1), nn.BatchNorm3d(out_channels), nn.ReLU(inplace=True))
-
-    def forward(self, x):
-        d, h, w = x.shape[2:]
-        feat1 = self.conv1(x)
-        feat2 = self.conv2(x)
-        feat3 = self.conv3(x)
-        feat4 = self.conv4(x)
-        feat5 = F.interpolate(self.pool(x), size=(d, h, w), mode='trilinear', align_corners=False)
-        return self.out_conv(torch.cat([feat1, feat2, feat3, feat4, feat5], dim=1))
-
-class ASPP3DPEFTAttentionUNet(nn.Module):
-    """SOTA 3D PEFT Attention U-Net supporting 3 or 4 Input Channels."""
-    def __init__(self, in_ch=4, out_ch=1, base=16):
+class PEFT3DAttentionUNet(nn.Module):
+    """Proven 3-Channel 3D PEFT Attention U-Net (v2/v3)."""
+    def __init__(self, in_ch=3, out_ch=1, base=16):
         super().__init__()
         self.in_ch = in_ch
         self.enc1 = nn.Sequential(nn.Conv3d(in_ch, base, 3, padding=1), nn.BatchNorm3d(base), nn.ReLU(inplace=True))
@@ -77,7 +58,6 @@ class ASPP3DPEFTAttentionUNet(nn.Module):
         self.adapt2 = AdapterBlock3D(base*2)
         self.down2 = nn.Conv3d(base*2, base*4, 3, stride=2, padding=1)
 
-        self.aspp = ASPP3D(base*4, base*4)
         self.bottleneck = nn.Sequential(nn.BatchNorm3d(base*4), nn.ReLU(inplace=True), nn.Conv3d(base*4, base*4, 3, padding=1))
         self.adapt_bn = AdapterBlock3D(base*4)
 
@@ -94,7 +74,7 @@ class ASPP3DPEFTAttentionUNet(nn.Module):
     def forward(self, x):
         e1 = self.adapt1(self.enc1(x))
         e2 = self.adapt2(self.enc2(self.down1(e1)))
-        bn = self.adapt_bn(self.bottleneck(self.aspp(self.down2(e2))))
+        bn = self.adapt_bn(self.bottleneck(self.down2(e2)))
 
         up2 = self.up2(bn)
         att2 = self.att2(up2, e2)
@@ -107,7 +87,7 @@ class ASPP3DPEFTAttentionUNet(nn.Module):
         return torch.sigmoid(self.head(d1))
 
 # ==============================================================================
-# 2. FEATURE EXTRACTION & CONFIDENCE-GUIDED POST-PROCESSING UTILITIES
+# 2. FEATURE EXTRACTION & POST-PROCESSING UTILITIES
 # ==============================================================================
 
 def normalize_intensity_zscore(img):
@@ -131,54 +111,40 @@ def generate_spatial_prior_channel(target_shape=(96, 112, 96)):
     dist_from_center = np.sqrt(grid_z**2 + grid_y**2 + grid_x**2)
     return np.exp(-2.0 * (dist_from_center**2)).astype(np.float32)
 
-def generate_texture_variance_channel(img, kernel_size=3):
-    mean_val = ndimage.uniform_filter(img, size=kernel_size)
-    mean_sq = ndimage.uniform_filter(img**2, size=kernel_size)
-    var = np.maximum(0.0, mean_sq - mean_val**2)
-    return np.sqrt(var).astype(np.float32)
-
-def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.42):
+def postprocess_clean_mask(pred_mask, brain_mask, norm_img, thresh=0.35):
     """
-    Confidence-Guided Connected Component Filtering Post-Processor:
-    Evaluates peak probability (P_max) per connected component.
-    Retains high-confidence micro-lesions (P_max >= 0.75) down to 5 voxels
-    while purging background noise (P_max < 0.60 for volume < 500 voxels).
+    Proven v2/v3 Container Post-Processor:
+    Applies base probability thresholding (thresh=0.35) and retains connected
+    components while excluding central ventricle CSF noise.
     """
     struct = ndimage.generate_binary_structure(3, 1)
 
-    # 1. Central Ventricle Exclusion Corridor
+    # 1. Base thresholding
+    cand_bin = (pred_mask > thresh).astype(np.float32) * (brain_mask > 0)
+
+    # 2. Central Ventricle Exclusion Corridor
     x_dim, y_dim, z_dim = norm_img.shape
     x_indices, y_indices, z_indices = np.ogrid[:x_dim, :y_dim, :z_dim]
     norm_x = x_indices / float(x_dim)
     norm_y = y_indices / float(y_dim)
     norm_z = z_indices / float(z_dim)
 
-    ventricle_corridor = (0.28 <= norm_x) & (norm_x <= 0.58) & \
-                         (0.35 <= norm_y) & (norm_y <= 0.65) & \
-                         (0.25 <= norm_z) & (norm_z <= 0.72)
+    ventricle_corridor = (0.30 <= norm_x) & (norm_x <= 0.56) & \
+                         (0.38 <= norm_y) & (norm_y <= 0.62) & \
+                         (0.28 <= norm_z) & (norm_z <= 0.70)
                          
-    csf_ventricle_mask = ventricle_corridor & (norm_img < -0.40)
-    dilated_ventricle = ndimage.binary_dilation(csf_ventricle_mask, structure=struct, iterations=2)
+    csf_ventricle_mask = ventricle_corridor & (norm_img < -0.45)
+    if np.sum(csf_ventricle_mask) > 0:
+        dilated_ventricle = ndimage.binary_dilation(csf_ventricle_mask, structure=struct, iterations=2)
+        cand_bin[dilated_ventricle] = 0.0
 
-    # 2. Base candidate mask at threshold
-    cand_bin = (pred_mask > thresh).astype(np.float32) * (brain_mask > 0)
-    cand_bin[dilated_ventricle] = 0.0
-
-    # 3. Confidence-Guided Component Filtering
+    # 3. Retain connected components >= 10 voxels
     labeled, num_comp = ndimage.label(cand_bin)
     cleaned = np.zeros_like(cand_bin)
 
     for c in range(1, num_comp + 1):
         comp_mask = (labeled == c)
-        comp_probs = pred_mask[comp_mask]
-        p_max = np.max(comp_probs) if len(comp_probs) > 0 else 0.0
-        p_size = np.sum(comp_mask)
-
-        # Retention Rule: Retain if high confidence (p_max >= 0.75) AND size >= 5
-        # OR if moderate confidence (p_max >= 0.60) AND size >= 100
-        if p_max >= 0.75 and p_size >= 5:
-            cleaned[comp_mask] = 1.0
-        elif p_max >= 0.60 and p_size >= 100:
+        if np.sum(comp_mask) >= 10:
             cleaned[comp_mask] = 1.0
 
     # 4. 2D Slice Closing & Hole Filling
@@ -207,16 +173,16 @@ class ISLES2026Algorithm:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
-        self.model = None
-        self.in_ch = 4
+        self.model = PEFT3DAttentionUNet(in_ch=3, out_ch=1, base=16).to(self.device)
         self.load_model_weights()
 
     def load_model_weights(self):
         ckpt_paths = [
-            os.path.join(os.path.dirname(__file__), "checkpoints", "sota_patch_best.pth"),
-            os.path.join(os.path.dirname(__file__), "checkpoints", "fold_0.pth"),
+            os.path.join(os.path.dirname(__file__), "checkpoints", "epoch_50.pth"),
             os.path.join(os.path.dirname(__file__), "checkpoints", "hybrid_model_best.pth"),
-            os.path.join(os.path.dirname(__file__), "checkpoints", "epoch_50.pth")
+            "checkpoints/epoch_50.pth",
+            "checkpoints/hybrid_model_best.pth",
+            "/opt/algorithm/checkpoints/hybrid_model_best.pth"
         ]
 
         for path in ckpt_paths:
@@ -226,20 +192,14 @@ class ISLES2026Algorithm:
                     if isinstance(state, dict) and 'model_state_dict' in state:
                         state = state['model_state_dict']
 
-                    # Infer input channels from checkpoint weight shape
-                    if 'enc1.0.weight' in state:
-                        self.in_ch = state['enc1.0.weight'].shape[1]
-
-                    self.model = ASPP3DPEFTAttentionUNet(in_ch=self.in_ch, out_ch=1, base=16).to(self.device)
-                    self.model.load_state_dict(state, strict=False)
+                    self.model.load_state_dict(state, strict=True)
                     self.model.eval()
-                    print(f"[ISLES'26 Algorithm] Loaded model checkpoint from: {path} (in_ch={self.in_ch})", flush=True)
+                    print(f"[ISLES'26 Algorithm] Successfully loaded proven v2/v3 model checkpoint from: {path}", flush=True)
                     return
                 except Exception as e:
                     print(f"[ISLES'26 Algorithm] Warning loading checkpoint {path}: {e}", flush=True)
 
-        print("[ISLES'26 Algorithm] Warning: No trained checkpoint found. Initializing default 4-channel model.", flush=True)
-        self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
+        print("[ISLES'26 Algorithm] Warning: No trained checkpoint found. Initializing default weights.", flush=True)
         self.model.eval()
 
     def load_volume(self, file_path):
@@ -328,26 +288,19 @@ class ISLES2026Algorithm:
 
         contrast_res = np.abs(img_res - np.mean(img_res)).astype(np.float32)
         prior_res = generate_spatial_prior_channel(target_shape)
-        texture_res = generate_texture_variance_channel(img_res, kernel_size=3)
 
-        if self.in_ch == 4:
-            in_channels = [img_res, contrast_res, prior_res, texture_res]
-        else:
-            in_channels = [img_res, contrast_res, prior_res]
+        in_channels = [img_res, contrast_res, prior_res]
 
         in_tensor = torch.from_numpy(np.stack(in_channels, axis=0)).unsqueeze(0).float().to(self.device)
-        flipped_in_tensor = torch.flip(in_tensor, dims=[-1])
+        flipped_in_tensor = torch.flip(in_tensor, dims=[2])
 
         with torch.no_grad():
             prob_orig = self.model(in_tensor)[0, 0].cpu().numpy()
             prob_flip = self.model(flipped_in_tensor)[0, 0].cpu().numpy()
-            prob_unflip = np.flip(prob_flip, axis=-1)
+            prob_unflip = np.flip(prob_flip, axis=0)
             pred_prob_res = 0.5 * (prob_orig + prob_unflip)
 
-        prob_peak = np.max(pred_prob_res)
-        adaptive_thresh = 0.38 if prob_peak < 0.65 else 0.42
-
-        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=adaptive_thresh)
+        clean_mask_res = postprocess_clean_mask(pred_prob_res, brain_res, norm_img=img_res, thresh=0.35)
 
         prob_t = torch.from_numpy(pred_prob_res).unsqueeze(0).unsqueeze(0)
         mask_t = torch.from_numpy(clean_mask_res).unsqueeze(0).unsqueeze(0)
