@@ -246,8 +246,12 @@ class ISLES2026Algorithm:
         os.makedirs(seg_output_dir, exist_ok=True)
         os.makedirs(prob_output_dir, exist_ok=True)
 
-        seg_path = os.path.join(seg_output_dir, f"{file_path_base}_stroke-lesion-segmentation{ext}")
-        prob_path = os.path.join(prob_output_dir, f"{file_path_base}_lesion-probability-map{ext}")
+        # Primary Grand Challenge output path (exact base name) and secondary fallback path
+        seg_path_primary = os.path.join(seg_output_dir, f"{file_path_base}{ext}")
+        seg_path_fallback = os.path.join(seg_output_dir, f"{file_path_base}_stroke-lesion-segmentation{ext}")
+
+        prob_path_primary = os.path.join(prob_output_dir, f"{file_path_base}{ext}")
+        prob_path_fallback = os.path.join(prob_output_dir, f"{file_path_base}_lesion-probability-map{ext}")
 
         if is_mha and sitk is not None:
             seg_sitk = sitk.GetImageFromArray(np.transpose(seg_mask, (2, 1, 0)))
@@ -257,16 +261,20 @@ class ISLES2026Algorithm:
                 seg_sitk.CopyInformation(sitk_ref)
                 prob_sitk.CopyInformation(sitk_ref)
 
-            sitk.WriteImage(seg_sitk, seg_path)
-            sitk.WriteImage(prob_sitk, prob_path)
+            sitk.WriteImage(seg_sitk, seg_path_primary)
+            sitk.WriteImage(seg_sitk, seg_path_fallback)
+            sitk.WriteImage(prob_sitk, prob_path_primary)
+            sitk.WriteImage(prob_sitk, prob_path_fallback)
         else:
             if affine is None:
                 affine = np.eye(4)
-            nib.save(nib.Nifti1Image(seg_mask, affine, header), seg_path)
-            nib.save(nib.Nifti1Image(prob_map.astype(np.float32), affine, header), prob_path)
+            nib.save(nib.Nifti1Image(seg_mask, affine, header), seg_path_primary)
+            nib.save(nib.Nifti1Image(seg_mask, affine, header), seg_path_fallback)
+            nib.save(nib.Nifti1Image(prob_map.astype(np.float32), affine, header), prob_path_primary)
+            nib.save(nib.Nifti1Image(prob_map.astype(np.float32), affine, header), prob_path_fallback)
 
-        print(f"[ISLES'26 Algorithm] Saved segmentation: {seg_path}", flush=True)
-        print(f"[ISLES'26 Algorithm] Saved probability map: {prob_path}", flush=True)
+        print(f"[ISLES'26 Algorithm] Saved primary segmentation: {seg_path_primary}", flush=True)
+        print(f"[ISLES'26 Algorithm] Saved primary probability map: {prob_path_primary}", flush=True)
 
     def predict_native_patches(self, raw_img, brain_mask, patch_size=(128, 128, 128), stride=(32, 32, 32)):
         norm_img = normalize_intensity_zscore(raw_img)
@@ -326,7 +334,9 @@ class ISLES2026Algorithm:
             if os.path.exists(s_dir):
                 t1_files = sorted(glob.glob(os.path.join(s_dir, "*.nii*"))) + \
                            sorted(glob.glob(os.path.join(s_dir, "*.mha"))) + \
-                           sorted(glob.glob(os.path.join(s_dir, "*.mhd")))
+                           sorted(glob.glob(os.path.join(s_dir, "*.mhd"))) + \
+                           sorted(glob.glob(os.path.join(s_dir, "*.NII*"))) + \
+                           sorted(glob.glob(os.path.join(s_dir, "*.MHA*")))
                 if len(t1_files) > 0:
                     break
 
@@ -340,18 +350,33 @@ class ISLES2026Algorithm:
         chronicity   = 1
         days_post    = 365
         center_id    = "unknown"
-        meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
-        if os.path.exists(meta_path):
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
-            # Parse fields robustly (handles both int and str values)
-            chronicity = int(meta.get("CHRONICITY", 1))
-            days_post  = int(meta.get("DAYS_POST_STROKE", 14))
-            center_id  = str(meta.get("CENTER", "unknown"))
-            print(f"[ISLES'26 Algorithm] Metadata -> CENTER={center_id} | "
-                  f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
-        else:
-            print("[ISLES'26 Algorithm] No stroke-metadata.json found — using chronic defaults.", flush=True)
+
+        meta_candidates = [
+            os.path.join(self.input_dir, "stroke-metadata.json"),
+            os.path.join(self.input_dir, "stroke-metadata"),
+            os.path.join(self.input_dir, "stroke-metadata", "stroke-metadata.json"),
+            os.path.join(self.input_dir, "images", "stroke-metadata"),
+            os.path.join(self.input_dir, "images", "stroke-metadata.json")
+        ]
+
+        for meta_path in meta_candidates:
+            if os.path.exists(meta_path):
+                try:
+                    target_file = meta_path
+                    if os.path.isdir(meta_path):
+                        json_files = glob.glob(os.path.join(meta_path, "*.json"))
+                        if json_files: target_file = json_files[0]
+                    with open(target_file, "r") as f:
+                        meta = json.load(f)
+                    chronicity = int(meta.get("CHRONICITY", 1))
+                    days_post  = int(meta.get("DAYS_POST_STROKE", 14))
+                    center_id  = str(meta.get("CENTER", "unknown"))
+                    print(f"[ISLES'26 Algorithm] Metadata parsed -> CENTER={center_id} | "
+                          f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
+                    break
+                except Exception as e:
+                    print(f"[ISLES'26 Algorithm] Warning parsing metadata at {meta_path}: {e}", flush=True)
+
 
         # Biomarker-conditioned threshold:
         #   Acute (CHRONICITY=0 or <7 days): T1w signal barely visible → lower thresh
