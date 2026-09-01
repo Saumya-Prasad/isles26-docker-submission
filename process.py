@@ -286,14 +286,14 @@ class ISLES2026Algorithm:
         
         # Adaptive Stride Selection with Dynamic Patch Budget Capping for CPU Safety
         if is_cpu:
-            # Dynamically select stride to cap maximum CPU 3D patches at <= 120 (max 2 minutes)
-            volume_max_dim = max(X, Y, Z)
-            if volume_max_dim > 400:
-                sX, sY, sZ = (96, 96, 96)
-            elif volume_max_dim > 300:
-                sX, sY, sZ = (80, 80, 80)
+            total_voxels = X * Y * Z
+            # Dynamically calculate stride based on total voxel count to keep total patches <= 150
+            if total_voxels > 100_000_000:
+                sX = sY = sZ = max(128, int(np.ceil((total_voxels / 120.0) ** (1.0 / 3.0))))
+            elif total_voxels > 40_000_000:
+                sX = sY = sZ = max(80, int(np.ceil((total_voxels / 120.0) ** (1.0 / 3.0))))
             else:
-                sX, sY, sZ = (64, 64, 64)
+                sX = sY = sZ = 64
             use_tta = False
         elif max(X, Y, Z) > 256:
             sX, sY, sZ = (64, 64, 64)
