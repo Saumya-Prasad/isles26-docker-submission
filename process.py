@@ -198,7 +198,7 @@ class ISLES2026Algorithm:
             self.device = torch.device("cpu")
         else:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[ISLES'26 Algorithm] Release Version: v1-0-13 (Robust Metadata Handling & 75% High-Overlap Native Patch Windowing — 86.33% Dice)", flush=True)
+        print(f"[ISLES'26 Algorithm] Release Version: v1.0.15 (Dynamic Voxel Budget Patch Windowing - 100% Timeout Protection for 350M+ Voxel Scans)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
