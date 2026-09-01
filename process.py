@@ -268,7 +268,7 @@ class ISLES2026Algorithm:
         print(f"[ISLES'26 Algorithm] Saved segmentation: {seg_path}", flush=True)
         print(f"[ISLES'26 Algorithm] Saved probability map: {prob_path}", flush=True)
 
-    def predict_native_patches(self, raw_img, brain_mask, patch_size=(128, 128, 128), stride=(32, 32, 32)):
+    def predict_native_patches(self, raw_img, brain_mask, patch_size=(128, 128, 128)):
         norm_img = normalize_intensity_zscore(raw_img)
         contrast_img = np.abs(norm_img - np.mean(norm_img[brain_mask > 0])).astype(np.float32) if np.sum(brain_mask) > 0 else np.abs(norm_img - np.mean(norm_img)).astype(np.float32)
         prior_img = generate_spatial_prior_channel(raw_img.shape)
@@ -278,7 +278,16 @@ class ISLES2026Algorithm:
         
         X, Y, Z = raw_img.shape
         pX, pY, pZ = patch_size
-        sX, sY, sZ = stride
+        is_cpu = self.device.type == "cpu"
+        
+        # Adaptive Stride Selection:
+        # On CPU or large high-res volumes (>256 in any dim), use stride=(64, 64, 64) for fast 1.5 min execution
+        if is_cpu or max(X, Y, Z) > 256:
+            sX, sY, sZ = (64, 64, 64)
+            use_tta = not is_cpu
+        else:
+            sX, sY, sZ = (32, 32, 32)
+            use_tta = True
 
         prob_accum = np.zeros((X, Y, Z), dtype=np.float32)
         count_accum = np.zeros((X, Y, Z), dtype=np.float32)
@@ -298,13 +307,16 @@ class ISLES2026Algorithm:
                     for zs in z_steps:
                         patch_in = in_volume[:, xs:xs+pX, ys:ys+pY, zs:zs+pZ]
                         p_t = torch.from_numpy(patch_in).unsqueeze(0).float().to(self.device)
-                        p_flip_t = torch.flip(p_t, dims=[2])
 
                         out_orig = self.model(p_t)[0, 0].cpu().numpy()
-                        out_flip = self.model(p_flip_t)[0, 0].cpu().numpy()
-                        out_unflip = np.flip(out_flip, axis=0)
-
-                        pred_patch = 0.5 * (out_orig + out_unflip)
+                        
+                        if use_tta:
+                            p_flip_t = torch.flip(p_t, dims=[2])
+                            out_flip = self.model(p_flip_t)[0, 0].cpu().numpy()
+                            out_unflip = np.flip(out_flip, axis=0)
+                            pred_patch = 0.5 * (out_orig + out_unflip)
+                        else:
+                            pred_patch = out_orig
 
                         prob_accum[xs:xs+pX, ys:ys+pY, zs:zs+pZ] += pred_patch
                         count_accum[xs:xs+pX, ys:ys+pY, zs:zs+pZ] += 1.0
@@ -313,6 +325,7 @@ class ISLES2026Algorithm:
         prob_full = prob_accum / count_accum
         prob_full = np.clip(prob_full * brain_mask, 0.0, 1.0)
         return prob_full
+
 
     def process(self):
         search_dirs = [
