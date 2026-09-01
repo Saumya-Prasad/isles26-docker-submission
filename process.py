@@ -195,7 +195,7 @@ class ISLES2026Algorithm:
             self.output_dir = os.path.join(os.path.dirname(__file__), "test_data", "output")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[ISLES'26 Algorithm] Release Version: v1-0-12 (75% High-Overlap Native Patch Windowing — 86.33% Dice)", flush=True)
+        print(f"[ISLES'26 Algorithm] Release Version: v1-0-13 (Robust Metadata Handling & 75% High-Overlap Native Patch Windowing — 86.33% Dice)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
@@ -353,18 +353,44 @@ class ISLES2026Algorithm:
         chronicity   = 1
         days_post    = 365
         center_id    = "unknown"
-        meta_path = os.path.join(self.input_dir, "stroke-metadata.json")
-        if os.path.exists(meta_path):
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
-            # Parse fields robustly (handles both int and str values)
-            chronicity = int(meta.get("CHRONICITY", 1))
-            days_post  = int(meta.get("DAYS_POST_STROKE", 14))
-            center_id  = str(meta.get("CENTER", "unknown"))
-            print(f"[ISLES'26 Algorithm] Metadata -> CENTER={center_id} | "
-                  f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
-        else:
-            print("[ISLES'26 Algorithm] No stroke-metadata.json found — using chronic defaults.", flush=True)
+        def safe_int(val, default_val):
+            if val is None:
+                return default_val
+            try:
+                val_float = float(val)
+                if np.isnan(val_float):
+                    return default_val
+                return int(val_float)
+            except (ValueError, TypeError):
+                return default_val
+
+        meta_candidates = [
+            os.path.join(self.input_dir, "stroke-metadata.json"),
+            os.path.join(self.input_dir, "stroke-metadata"),
+            os.path.join(self.input_dir, "stroke-metadata", "stroke-metadata.json")
+        ] + glob.glob(os.path.join(self.input_dir, "**", "*metadata*.json"), recursive=True)
+
+        meta = {}
+        for m_path in meta_candidates:
+            if os.path.exists(m_path) and os.path.isfile(m_path):
+                try:
+                    with open(m_path, "r") as f:
+                        data = json.load(f)
+                    if isinstance(data, list) and len(data) > 0:
+                        meta = data[0]
+                    elif isinstance(data, dict):
+                        meta = data
+                    print(f"[ISLES'26 Algorithm] Found metadata file at: {m_path}", flush=True)
+                    break
+                except Exception as e:
+                    print(f"[ISLES'26 Algorithm] Warning reading metadata from {m_path}: {e}", flush=True)
+
+        chronicity = safe_int(meta.get("CHRONICITY"), 1)
+        days_post  = safe_int(meta.get("DAYS_POST_STROKE"), 365)
+        center_id  = str(meta.get("CENTER") or "unknown")
+
+        print(f"[ISLES'26 Algorithm] Parsed Metadata -> CENTER={center_id} | "
+              f"CHRONICITY={chronicity} | DAYS_POST_STROKE={days_post}", flush=True)
 
         # Biomarker-conditioned threshold:
         #   Acute (CHRONICITY=0 or <7 days): T1w signal barely visible → lower thresh
