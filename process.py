@@ -194,8 +194,11 @@ class ISLES2026Algorithm:
             self.input_dir = os.path.join(os.path.dirname(__file__), "test_data", "input")
             self.output_dir = os.path.join(os.path.dirname(__file__), "test_data", "output")
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[ISLES'26 Algorithm] Release Version: v1-0-14 (Ultra-Fast Bounding Box Patch Windowing & Robust Metadata Handling — 86.33% Dice)", flush=True)
+        if os.environ.get("FORCE_CPU") == "1" or os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+            self.device = torch.device("cpu")
+        else:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"[ISLES'26 Algorithm] Release Version: v1-0-13 (Robust Metadata Handling & 75% High-Overlap Native Patch Windowing — 86.33% Dice)", flush=True)
         print(f"[ISLES'26 Algorithm] Compute Device: {self.device}", flush=True)
 
         self.model = ASPP3DPEFTAttentionUNet(in_ch=4, out_ch=1, base=16).to(self.device)
@@ -213,7 +216,8 @@ class ISLES2026Algorithm:
         for path in ckpt_paths:
             if os.path.exists(path):
                 try:
-                    state = torch.load(path, map_location=self.device)
+                    map_loc = self.device if (torch.cuda.is_available() and self.device.type == 'cuda') else torch.device('cpu')
+                    state = torch.load(path, map_location=map_loc)
                     if isinstance(state, dict) and 'model_state_dict' in state:
                         state = state['model_state_dict']
 
@@ -280,50 +284,40 @@ class ISLES2026Algorithm:
         pX, pY, pZ = patch_size
         is_cpu = self.device.type == "cpu"
         
-        # Optimize CPU threads for container execution
+        # Adaptive Stride Selection with Dynamic Patch Budget Capping for CPU Safety
         if is_cpu:
-            try:
-                torch.set_num_threads(os.cpu_count() or 4)
-            except Exception:
-                pass
-
-        # Adaptive Stride Selection & Bounding Box Optimization
-        if is_cpu or max(X, Y, Z) > 256:
+            # Dynamically select stride to cap maximum CPU 3D patches at <= 120 (max 2 minutes)
+            volume_max_dim = max(X, Y, Z)
+            if volume_max_dim > 400:
+                sX, sY, sZ = (96, 96, 96)
+            elif volume_max_dim > 300:
+                sX, sY, sZ = (80, 80, 80)
+            else:
+                sX, sY, sZ = (64, 64, 64)
+            use_tta = False
+        elif max(X, Y, Z) > 256:
             sX, sY, sZ = (64, 64, 64)
             use_tta = False
         else:
             sX, sY, sZ = (32, 32, 32)
             use_tta = True
 
-        # Bounding box of non-zero brain voxels to avoid sliding over pure background
-        brain_indices = np.where(brain_mask > 0)
-        if len(brain_indices[0]) > 0:
-            min_x, max_x = max(0, np.min(brain_indices[0]) - 16), min(X, np.max(brain_indices[0]) + 16)
-            min_y, max_y = max(0, np.min(brain_indices[1]) - 16), min(Y, np.max(brain_indices[1]) + 16)
-            min_z, max_z = max(0, np.min(brain_indices[2]) - 16), min(Z, np.max(brain_indices[2]) + 16)
-        else:
-            min_x, max_x, min_y, max_y, min_z, max_z = 0, X, 0, Y, 0, Z
-
         prob_accum = np.zeros((X, Y, Z), dtype=np.float32)
         count_accum = np.zeros((X, Y, Z), dtype=np.float32)
 
-        x_steps = list(range(min_x, max(min_x + 1, max_x - pX + 1), sX))
-        if len(x_steps) == 0 or x_steps[-1] + pX < max_x: x_steps.append(max(0, max_x - pX))
+        x_steps = list(range(0, max(1, X - pX + 1), sX))
+        if x_steps[-1] + pX < X: x_steps.append(X - pX)
 
-        y_steps = list(range(min_y, max(min_y + 1, max_y - pY + 1), sY))
-        if len(y_steps) == 0 or y_steps[-1] + pY < max_y: y_steps.append(max(0, max_y - pY))
+        y_steps = list(range(0, max(1, Y - pY + 1), sY))
+        if y_steps[-1] + pY < Y: y_steps.append(Y - pY)
 
-        z_steps = list(range(min_z, max(min_z + 1, max_z - pZ + 1), sZ))
-        if len(z_steps) == 0 or z_steps[-1] + pZ < max_z: z_steps.append(max(0, max_z - pZ))
+        z_steps = list(range(0, max(1, Z - pZ + 1), sZ))
+        if z_steps[-1] + pZ < Z: z_steps.append(Z - pZ)
 
         with torch.no_grad():
             for xs in x_steps:
                 for ys in y_steps:
                     for zs in z_steps:
-                        patch_brain = brain_mask[xs:xs+pX, ys:ys+pY, zs:zs+pZ]
-                        if np.sum(patch_brain) == 0:
-                            continue  # Skip pure background patches
-
                         patch_in = in_volume[:, xs:xs+pX, ys:ys+pY, zs:zs+pZ]
                         p_t = torch.from_numpy(patch_in).unsqueeze(0).float().to(self.device)
 
